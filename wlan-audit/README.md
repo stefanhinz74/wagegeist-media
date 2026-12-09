@@ -10,6 +10,10 @@ fester Rechner wiedererkennbar ist.
 ## Was es tut
 - Netze scannen: SSID, Verschlüsselung, Kanal, Signal, versteckte SSIDs
 - Bewertung pro Netz: KRITISCH (offen/WEP) → SCHWACH (altes WPA) → OK (WPA2) → GUT (WPA3)
+- **Evil-Twin-Erkennung**: warnt, wenn dieselbe SSID mit abweichender
+  Verschlüsselung auftaucht (Hinweis auf einen untergeschobenen Access Point)
+- **2,4-GHz-Kanalüberlappung**: Kanal-Histogramm, Last auf den Ankerkanälen
+  1/6/11 und Empfehlung für den freiesten Kanal
 - Konkrete Empfehlungen je Befund
 - Export als Markdown oder JSON (für Kundenberichte)
 - MAC-Adresse zufällig setzen / zurücksetzen („verschleiern")

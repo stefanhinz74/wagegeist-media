@@ -167,6 +167,63 @@ def assess(net):
     return findings
 
 
+def detect_evil_twins(nets):
+    """SSIDs, die mit unterschiedlicher Verschlüsselung auftreten.
+
+    Klassischer Hinweis auf einen untergeschobenen Access Point (Evil Twin):
+    derselbe Netzname, aber z. B. einmal WPA2 und einmal offen. Mehrere APs
+    mit identischer SSID und identischer Verschlüsselung sind normal (Mesh,
+    Roaming, Band-Steering) und werden NICHT gemeldet.
+    """
+    groups = {}
+    for n in nets:
+        if n.get("hidden"):
+            continue
+        groups.setdefault(n["ssid"], []).append(n)
+
+    twins = []
+    for ssid, members in groups.items():
+        distinct_sec = {m["security"] for m in members}
+        if len(distinct_sec) > 1:
+            twins.append({"ssid": ssid, "members": members})
+    return twins
+
+
+def analyze_24ghz(nets):
+    """Kanalbelegung und Überlappung im 2,4-GHz-Band bewerten.
+
+    Im 2,4-GHz-Band überlappen sich 20-MHz-Kanäle, die weniger als 5 Kanäle
+    auseinanderliegen. Nur 1, 6 und 11 sind vollständig überlappungsfrei.
+    """
+    nets24 = [n for n in nets if n.get("channel_num") and n["channel_num"] <= 14]
+    if not nets24:
+        return None
+
+    hist = {}
+    for n in nets24:
+        hist[n["channel_num"]] = hist.get(n["channel_num"], 0) + 1
+
+    # Last auf den drei sauberen Ankerkanälen (±4 Kanäle = Überlappungsbereich)
+    anchors = {1: 0, 6: 0, 11: 0}
+    for n in nets24:
+        for a in anchors:
+            if abs(n["channel_num"] - a) <= 4:
+                anchors[a] += 1
+
+    off_anchor = sorted(
+        {n["channel_num"] for n in nets24 if n["channel_num"] not in (1, 6, 11)}
+    )
+    best = min(anchors, key=lambda a: anchors[a])
+
+    return {
+        "count": len(nets24),
+        "hist": hist,
+        "anchors": anchors,
+        "off_anchor": off_anchor,
+        "best": best,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Scannen
 # ---------------------------------------------------------------------------
@@ -216,6 +273,7 @@ def _parse_sp_network(n, connected=False):
             rssi = int(m.group(1))
 
     channel = n.get("spairport_network_channel", "")
+    cnum = _channel_num(channel)
 
     return {
         "ssid": name or "(versteckt)",
@@ -225,9 +283,25 @@ def _parse_sp_network(n, connected=False):
         "security_risk": (label, risk),
         "risk": risk,
         "channel": str(channel).strip(),
+        "channel_num": cnum,
+        "band": _band(cnum),
         "rssi": rssi,
         "connected": connected,
     }
+
+
+def _channel_num(s):
+    """Führende Kanalnummer aus einem Kanal-String extrahieren."""
+    m = re.search(r"\d+", str(s))
+    return int(m.group()) if m else None
+
+
+def _band(cnum):
+    if cnum is None:
+        return "?"
+    if cnum <= 14:
+        return "2,4 GHz"
+    return "5 GHz"
 
 
 def scan_airport_fallback():
@@ -251,6 +325,7 @@ def scan_airport_fallback():
             continue
         ssid, _bssid, rssi, channel, sec = m.groups()
         label, risk = normalize_security(_airport_sec_to_key(sec))
+        cnum = _channel_num(channel)
         others.append({
             "ssid": ssid.strip() or "(versteckt)",
             "hidden": not ssid.strip(),
@@ -259,6 +334,8 @@ def scan_airport_fallback():
             "security_risk": (label, risk),
             "risk": risk,
             "channel": channel,
+            "channel_num": cnum,
+            "band": _band(cnum),
             "rssi": int(rssi),
             "connected": False,
         })
@@ -342,6 +419,36 @@ def print_report(result):
             print(f"            → {f}")
         print()
 
+    # --- Evil-Twin-Erkennung ---
+    twins = detect_evil_twins(nets)
+    if twins:
+        print("-" * 72)
+        print("WARNUNG — MÖGLICHE EVIL TWINS (gleiche SSID, andere Verschlüsselung):")
+        for t in twins:
+            print(f"  ! {t['ssid']}")
+            for m in t["members"]:
+                rssi = f"{m['rssi']} dBm" if m["rssi"] is not None else "n/a"
+                print(f"      - {m['security']}  |  Kanal {m['channel'] or '?'}  |  {rssi}")
+            print("      → Derselbe Netzname mit unterschiedlicher Verschlüsselung.")
+            print("        Prüfen, ob ein fremder Access Point euer WLAN nachahmt.")
+        print()
+
+    # --- 2,4-GHz-Kanalüberlappung ---
+    band = analyze_24ghz(nets)
+    if band:
+        print("-" * 72)
+        print(f"2,4-GHz-KANALBELEGUNG ({band['count']} Netze):")
+        for ch in sorted(band["hist"]):
+            bar = "#" * band["hist"][ch]
+            print(f"  Kanal {ch:>2}: {bar} ({band['hist'][ch]})")
+        a = band["anchors"]
+        print(f"  Last auf Ankerkanälen — 1: {a[1]}   6: {a[6]}   11: {a[11]}")
+        if band["off_anchor"]:
+            print(f"  Netze auf überlappenden Kanälen: {', '.join(map(str, band['off_anchor']))}")
+            print("  → Diese erzeugen Störungen quer über das Band. Möglichst nur 1/6/11 nutzen.")
+        print(f"  → Empfehlung für euer eigenes Netz: Kanal {band['best']} (aktuell am wenigsten belegt).")
+        print()
+
     print("-" * 72)
     print("Hinweis: Passiver Scan (nur Beacon-Auswertung). Nur für eigene oder")
     print("ausdrücklich beauftragte Netze. Keine Angriffe, kein Cracking.")
@@ -378,6 +485,34 @@ def write_markdown(result, path):
             lines.append("")
     if not any_finding:
         lines.append("Keine auffälligen Befunde.\n")
+
+    twins = detect_evil_twins(nets)
+    if twins:
+        lines.append("## Mögliche Evil Twins\n")
+        lines.append("Gleiche SSID mit unterschiedlicher Verschlüsselung — prüfen, "
+                     "ob ein fremder Access Point ein Netz nachahmt.\n")
+        for t in twins:
+            lines.append(f"**{t['ssid']}**")
+            for m in t["members"]:
+                rssi = f"{m['rssi']} dBm" if m["rssi"] is not None else "n/a"
+                lines.append(f"- {m['security']} · Kanal {m['channel'] or '?'} · {rssi}")
+            lines.append("")
+
+    band = analyze_24ghz(nets)
+    if band:
+        lines.append("## 2,4-GHz-Kanalbelegung\n")
+        lines.append("| Kanal | Netze |")
+        lines.append("|---|---|")
+        for ch in sorted(band["hist"]):
+            lines.append(f"| {ch} | {band['hist'][ch]} |")
+        a = band["anchors"]
+        lines.append(f"\nLast auf Ankerkanälen — 1: {a[1]}, 6: {a[6]}, 11: {a[11]}.  ")
+        if band["off_anchor"]:
+            lines.append(f"Netze auf überlappenden Kanälen: "
+                         f"{', '.join(map(str, band['off_anchor']))}. Möglichst nur 1/6/11 nutzen.  ")
+        lines.append(f"**Empfehlung für das eigene Netz: Kanal {band['best']}** "
+                     f"(aktuell am wenigsten belegt).\n")
+
     lines.append("---")
     lines.append("_Passiver Scan (Beacon-Auswertung). Nur für eigene oder "
                  "ausdrücklich beauftragte Netze._")
